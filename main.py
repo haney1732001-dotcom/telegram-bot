@@ -32,7 +32,8 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"خطأ بجلب السعر: {e}")
 
 def main():
-    keep_alive()
+    keep_alive(asyncio.set_event_loop(asyncio.new_event_loop)
+               keep_alive()
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("signal", signal))
