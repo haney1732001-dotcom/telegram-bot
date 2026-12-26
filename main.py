@@ -10,7 +10,6 @@ CHAT_IDS = set()
 
 def is_market_open():
     now = datetime.utcnow()
-    # السبت مسكر كلو، الأحد قبل 22:00 مسكر، الجمعة بعد 22:00 مسكر
     if now.weekday() == 5:
         return False
     if now.weekday() == 6 and now.hour < 22:
@@ -122,7 +121,7 @@ def get_signal_text():
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
-    await update.message.reply_text("تم ✅ رح أبعتلك إشارة كل 30 دقيقة لما السوق فاتح\nاكتب /signal للتحليل هسا")
+    await update.message.reply_text("تم ✅ رح أبعتلك إشارة كل 10 دقايق لما القوة 6/10 وفوق\nاكتب /signal للتحليل هسا")
 
 async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_market_open():
@@ -136,8 +135,9 @@ async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
     if not is_market_open(): return
     try:
         text = get_signal_text()
-        for cid in list(CHAT_IDS):
-            await context.bot.send_message(chat_id=cid, text=text)
+        if "6/10" in text or "7/10" in text or "8/10" in text or "9/10" in text or "10/10" in text:
+            for cid in list(CHAT_IDS):
+                await context.bot.send_message(chat_id=cid, text=text)
     except Exception as e:
         print(f"Auto error: {e}")
 
@@ -147,7 +147,7 @@ def main():
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("signal", signal))
-    app.job_queue.run_repeating(auto_signal, interval=1800, first=10)
+    app.job_queue.run_repeating(auto_signal, interval=600, first=10)
     print("Bot started...")
     app.run_polling()
 
