@@ -1,4 +1,3 @@
-
 import os, threading, asyncio
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
@@ -6,6 +5,7 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
+CHAT_IDS = set()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -19,66 +19,122 @@ def keep_alive():
     port = int(os.environ.get("PORT", 10000))
     threading.Thread(target=lambda: HTTPServer(("0.0.0.0", port), Handler).serve_forever(), daemon=True).start()
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("أهلاً! البوت شغال ✅\nاكتب /signal للتحليل")
+def get_closes(interval, range_):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval={interval}&range={range_}"
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    d = r.json()["chart"]["result"][0]
+    c = d["indicators"]["quote"][0]["close"]
+    vols = d["indicators"]["quote"][0].get("volume", [])
+    return [x for x in c if x is not None], [v or 0 for v in vols if v is not None]
 
-async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        url = "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=15m&range=2d"
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        data = r.json()["chart"]["result"][0]
-        closes = data["indicators"]["quote"][0]["close"]
-        closes = [c for c in closes if c is not None]
-        price = closes[-1]
-        # EMA 20
-        ema20 = sum(closes[-20:]) / 20
-        # RSI 14 بسيط
-        gains = losses = 0
-        for i in range(-14, 0):
-            diff = closes[i] - closes[i-1]
-            if diff > 0: gains += diff
-            else: losses += -diff
-        rsi = 100 - (100 / (1 + (gains/14) / (losses/14 + 0.0001))) if losses > 0 else 70
-        high = max(closes[-20:])
-        low = min(closes[-20:])
+def rsi_calc(closes, period=14):
+    gains = losses = 0
+    for i in range(-period, 0):
+        diff = closes[i] - closes[i-1]
+        if diff > 0: gains += diff
+        else: losses += -diff
+    if losses == 0: return 70
+    return 100 - (100 / (1 + (gains/period)/(losses/period)))
 
-        if price > ema20 and rsi < 70:
-            direction = "🟢 BUY شراء"
-            entry = price
-            sl = round(price - 5, 1)
-            tp1 = round(price + 6, 1)
-            tp2 = round(price + 12, 1)
-            reason = f"السعر فوق EMA20 ({ema20:.1f}) و RSI {rsi:.0f} يعني زخم صاعد"
-        elif price < ema20 and rsi > 30:
-            direction = "🔴 SELL بيع"
-            entry = price
-            sl = round(price + 5, 1)
-            tp1 = round(price - 6, 1)
-            tp2 = round(price - 12, 1)
-            reason = f"السعر تحت EMA20 ({ema20:.1f}) و RSI {rsi:.0f} يعني زخم هابط"
-        else:
-            direction = "⚪ انتظر - لا تدخل"
-            entry = price
-            sl = round(low, 1)
-            tp1 = round(high, 1)
-            tp2 = round(high + 5, 1)
-            reason = f"السوق متذبذب، RSI {rsi:.0f}"
+def ema_calc(closes, period):
+    return sum(closes[-period:]) / period
 
-        msg = f"""📊 GOLD: {price:.1f}
+def get_signal_text():
+    c15, v15 = get_closes("15m", "2d")
+    c1h, _ = get_closes("1h", "5d")
+    price = c15[-1]
+
+    ema20_15 = ema_calc(c15, 20)
+    ema50_15 = ema_calc(c15, 50)
+    ema50_1h = ema_calc(c1h, 50)
+    ema200_1h = ema_calc(c1h, 200)
+    rsi15 = rsi_calc(c15)
+    rsi1h = rsi_calc(c1h)
+    diffs = [abs(c15[i]-c15[i-1]) for i in range(-14, 0)]
+    atr = sum(diffs)/len(diffs)
+    high = max(c15[-40:])
+    low = min(c15[-40:])
+    avg_vol = sum(v15[-20:])/20 if v15 else 1
+    last_vol = v15[-1] if v15 else 0
+
+    buy = sell = 0
+    # 1-2 ترند ساعة
+    if price > ema50_1h: buy += 2
+    else: sell += 2
+    if price > ema200_1h: buy += 1
+    else: sell += 1
+    # 3-4 ترند 15د
+    if ema20_15 > ema50_15: buy += 2
+    else: sell += 2
+    # 5 RSI
+    if 50 < rsi15 < 68 and rsi1h > 50: buy += 1
+    if 32 < rsi15 < 50 and rsi1h < 50: sell += 1
+    # 6 دعم / مقاومة
+    if abs(price-low) < atr*1.5: buy += 1
+    if abs(price-high) < atr*1.5: sell += 1
+    # 7 زخم الشمعة الأخيرة
+    if c15[-1] > c15[-2]: buy += 1
+    else: sell += 1
+    # 8 حجم
+    if last_vol > avg_vol: 
+        if buy > sell: buy += 1
+        else: sell += 1
+
+    sl_dist = max(atr*1.5, 3)
+
+    if buy >= sell and buy >= 5:
+        direction = "🟢 BUY" if buy >= 7 else "🟡 BUY متوسط"
+        sl = round(price - sl_dist, 1)
+        tp1 = round(price + sl_dist*1.5, 1)
+        tp2 = round(price + sl_dist*2.5, 1)
+        score = buy
+        reason = f"ترند صاعد، RSI 15د {rsi15:.0f} / ساعة {rsi1h:.0f}"
+    elif sell > buy and sell >= 5:
+        direction = "🔴 SELL" if sell >= 7 else "🟡 SELL متوسط"
+        sl = round(price + sl_dist, 1)
+        tp1 = round(price - sl_dist*1.5, 1)
+        tp2 = round(price - sl_dist*2.5, 1)
+        score = sell
+        reason = f"ترند هابط، RSI 15د {rsi15:.0f} / ساعة {rsi1h:.0f}"
+    else:
+        direction = "⚪ انتظر"
+        sl = round(low, 1)
+        tp1 = round(high, 1)
+        tp2 = round(high + atr, 1)
+        score = max(buy, sell)
+        reason = f"السوق متذبذب - BUY {buy}/10 | SELL {sell}/10"
+
+    return f"""📊 GOLD: {price:.1f} ⏰
 
 {direction}
-🎯 دخول: {entry:.1f}
+💪 القوة: {score}/10
+🎯 دخول: {price:.1f}
 🛑 ستوب: {sl}
 ✅ هدف 1: {tp1}
 ✅ هدف 2: {tp2}
 
-📈 تحليل: {reason}
+📈 {reason}
 🔝 مقاومة: {high:.1f}
 🔽 دعم: {low:.1f}
+⚠️ مخاطرة 1% فقط
 """
-        await update.message.reply_text(msg)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    CHAT_IDS.add(update.effective_chat.id)
+    await update.message.reply_text("تم ✅ رح أبعتلك إشارة كل 30 دقيقة\nقوية + متوسطة + انتظر\nاكتب /signal للتحليل هسا")
+
+async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try: await update.message.reply_text(get_signal_text())
+    except Exception as e: await update.message.reply_text(f"خطأ: {e}")
+
+async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
+    if not CHAT_IDS: return
+    try:
+        text = get_signal_text()
+        for cid in list(CHAT_IDS):
+            await context.bot.send_message(chat_id=cid, text=text)
     except Exception as e:
-        await update.message.reply_text(f"خطأ: {e}")
+        print(f"Auto error: {e}")
 
 def main():
     keep_alive()
@@ -86,6 +142,7 @@ def main():
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("signal", signal))
+    app.job_queue.run_repeating(auto_signal, interval=1800, first=10)
     print("Bot started...")
     app.run_polling()
 
